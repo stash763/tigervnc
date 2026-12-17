@@ -73,6 +73,10 @@ private:
   void updateSessions();
   void updateView();
 
+  // Marks the window as closed and takes it off screen. Everything that ends a
+  // session with the monitor goes through here, and main watches closed().
+  void requestClose();
+
   // Picks up a click on the session list, which is polled rather than handled
   // in a callback so that a rebuild can never lose the selection.
   void syncSelection();
@@ -81,6 +85,9 @@ private:
   static void onClear(Fl_Widget*, void* data);
   static void onVerbose(Fl_Widget*, void* data);
   static void onCursorToggled(Fl_Widget*, void* data);
+
+  // Global event handler, registered with Fl::add_handler, for Ctrl+Q.
+  static int onGlobalEvent(int event);
 
   SessionRef selectedSession() const;
 

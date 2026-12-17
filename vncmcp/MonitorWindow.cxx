@@ -445,6 +445,12 @@ private:
  * The monitor window                                                 *
  * ================================================================== */
 
+// The monitor window, for the global event handler. FLTK 1.3 hands a handler
+// nothing but the event, and there is exactly one monitor window per process, so
+// a file scope pointer is both the simplest way to reach it and honest about how
+// many there can be.
+static MonitorWindow* monitorSelf = nullptr;
+
 MonitorWindow::MonitorWindow()
   : Fl_Window(1200, 840, nullptr),
     sessionList_(nullptr),
@@ -497,12 +503,18 @@ MonitorWindow::MonitorWindow()
 
   end();
 
+  // For Ctrl+Q; see onGlobalEvent().
+  monitorSelf = this;
+  Fl::add_handler(onGlobalEvent);
+
   arrange();
 }
 
 MonitorWindow::~MonitorWindow()
 {
   Fl::remove_timeout(onTimeout, this);
+  Fl::remove_handler(onGlobalEvent);
+  monitorSelf = nullptr;
 }
 
 void MonitorWindow::showUp()
@@ -554,6 +566,31 @@ void MonitorWindow::resize(int x, int y, int w, int h)
   view_->redraw();
 }
 
+void MonitorWindow::requestClose()
+{
+  closed_ = true;
+  Fl::remove_timeout(onTimeout, this);
+  hide();
+}
+
+int MonitorWindow::onGlobalEvent(int event)
+{
+  // Ctrl+Q quits, for anyone who would rather not hunt for the close button.
+  //
+  // A global handler rather than FL_KEYDOWN in handle(), because this window's
+  // children take the focus, and a key pressed while the session list is focused
+  // never reaches the window at all. Keys only ever arrive at the focused window,
+  // and this is the only window there is.
+  if ((monitorSelf == nullptr) || !monitorSelf->visible_)
+    return 0;
+
+  if ((event != FL_KEYDOWN) || (Fl::event_key() != 'q') || !Fl::event_ctrl())
+    return 0;
+
+  monitorSelf->requestClose();
+  return 1;
+}
+
 int MonitorWindow::handle(int event)
 {
   switch (event) {
@@ -561,19 +598,8 @@ int MonitorWindow::handle(int event)
     // The window manager's close button, or Alt+F4. Closing the monitor stops
     // the server: with no way to watch the agent, keeping it running helps
     // nobody, and the agent will notice the pipe went away.
-    closed_ = true;
-    Fl::remove_timeout(onTimeout, this);
-    hide();
+    requestClose();
     return 1;
-
-  case FL_SHORTCUT:
-    if ((Fl::event_key() == 'q') && Fl::event_ctrl()) {
-      closed_ = true;
-      Fl::remove_timeout(onTimeout, this);
-      hide();
-      return 1;
-    }
-    break;
 
   case FL_SHOW:
     visible_ = true;

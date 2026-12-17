@@ -54,7 +54,9 @@ Running it
 Protocol messages go on stdout and everything else on stderr, so a stray log
 line cannot corrupt the transport. With no `DISPLAY`, or with `-http`, the
 window is dropped and the server runs headless. Closing the monitor window, or
-pressing `Ctrl+Q` in it, shuts the server down.
+pressing `Ctrl+Q` in it, shuts the server down, and so do `Ctrl+C` and
+`SIGTERM`: remote sessions are closed either way, and an agent that is still
+connected finds the pipe gone.
 
 To drive it by hand, or from a script that is not an MCP client:
 
