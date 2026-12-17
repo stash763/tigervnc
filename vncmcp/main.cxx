@@ -57,18 +57,12 @@ namespace {
 
 std::atomic<bool> stopRequested(false);
 
-// Written to by the signal handler so that it has something it is allowed to do
-// from a signal context; the GUI loop polls stopRequested on its own timer, so
-// nothing needs to read the pipe.
-int signalPipe[2] = { -1, -1 };
-
 void onSignal(int)
 {
+  // All a signal handler may do. Both loops poll this flag, the protocol loop
+  // between messages and the GUI loop on its timer, so there is nothing else to
+  // wake.
   stopRequested.store(true);
-
-  char byte = 1;
-  ssize_t ignored = write(signalPipe[1], &byte, 1);
-  (void)ignored;
 }
 
 void installSignalHandlers()
@@ -76,11 +70,6 @@ void installSignalHandlers()
   // Writing to a pipe that the MCP client has closed must not be fatal: the
   // write fails, and the loop notices the closed input instead.
   signal(SIGPIPE, SIG_IGN);
-
-  if (pipe(signalPipe) != 0) {
-    signalPipe[0] = signalPipe[1] = -1;
-    return;
-  }
 
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
@@ -235,32 +224,35 @@ int main(int argc, char** argv)
   if (http) {
     logInfo("mcp", core::format("Listening for MCP over HTTP on %s:%d",
                                 httpHost.c_str(), httpPort));
-
-    // start(true) blocks and returns when the server stops.
-    if (!server.start(true)) {
-      logError("mcp", "Could not start the HTTP listener, is the port in use?");
-      return 1;
-    }
-
-    SessionManager::get().closeAll();
-    return 0;
   }
 
-  // Set once a window is actually on screen, so that a display that could not
-  // be reached falls back to waiting on the protocol thread instead.
-  bool ranGui = false;
+  // Set once the protocol loop has ended by itself, which is the tidy way for
+  // the process to finish.
+  std::atomic<bool> ioFinished(false);
 
-  // stdio runs on its own thread so that the monitor window can keep the main
-  // thread, which FLTK insists on.
-  std::thread ioThread([&server] {
+  // Something for the thread to report a fatal transport error with, since it
+  // cannot return one to main.
+  std::string ioError;
+
+  // Neither transport can be interrupted from outside: stdio sits in a read on
+  // a pipe, HTTP in accept(). They run here while this thread watches for a
+  // signal or for the monitor window to close. FLTK insists on the main thread
+  // anyway, which is the other reason neither transport can have it.
+  std::thread ioThread([&server, &ioFinished, &ioError, http] {
     try {
-      server.start_stdio();
+      if (http) {
+        // start(true) blocks and returns when the server stops.
+        if (!server.start(true))
+          ioError = "Could not start the HTTP listener, is the port in use?";
+      } else {
+        server.start_stdio();
+      }
     } catch (std::exception& e) {
-      logError("mcp", core::format("The protocol loop stopped: %s", e.what()));
+      ioError = core::format("The protocol loop stopped: %s", e.what());
     }
 
+    ioFinished.store(true);
     stopRequested.store(true);
-    logInfo("mcp", "The MCP client closed the connection");
   });
 
   if (wantGui) {
@@ -276,28 +268,52 @@ int main(int argc, char** argv)
 
     window.show(1, fltkArgv);
     window.showUp();
-    ranGui = true;
 
     while (!stopRequested.load() && !window.closed())
       Fl::wait(kEventInterval);
 
     if (window.closed())
       logInfo("mcp", "The monitor window was closed");
-  }
-
-  if (!ranGui) {
+  } else {
     while (!stopRequested.load())
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
 
-  // The stdio loop only notices a closed pipe when it next tries to read, so
-  // stop it explicitly instead of waiting for that.
-  server.stop();
-  ioThread.join();
+  // The protocol loop only notices between messages, so stop it explicitly
+  // rather than waiting for it to look up, but only once it has finished with
+  // the client: taking a stdio session down while its read is still pending
+  // waits on a read that nothing can interrupt.
+  if (ioFinished.load()) {
+    server.stop();
+    ioThread.join();
+
+    SessionManager::get().closeAll();
+
+    if (!ioError.empty()) {
+      logError("mcp", ioError);
+      return 1;
+    }
+
+    logInfo("mcp", "The MCP client closed the connection");
+    logInfo("mcp", "Stopped");
+
+    return 0;
+  }
+
+  // Asked to stop by a signal, or by the monitor window being closed, with a
+  // client still connected: the loop is parked in a read that cannot be woken,
+  // and neither waiting for it nor taking the transport down would finish, so
+  // say the goodbyes that can be said and leave. Closing the VNC sessions is
+  // the part worth doing; the operating system closes the sockets.
+  ioThread.detach();
 
   SessionManager::get().closeAll();
-
   logInfo("mcp", "Stopped");
 
-  return 0;
+  // Leaving through exit() would run static destructors while the detached
+  // thread is parked in a system call, so go directly. The loggers flush every
+  // line, so nothing of ours is left in a stdio buffer: flushing all the
+  // streams here was tried and hung, on a lock held by a thread that had
+  // already stopped caring about the answer.
+  _exit(0);
 }

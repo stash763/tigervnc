@@ -580,7 +580,14 @@ int MonitorWindow::handle(int event)
     break;
 
   case FL_HIDE:
+    // This is what closing the window looks like with FLTK 1.3: the window
+    // manager's request hides it and the window is told so, with no FL_CLOSE to
+    // trap, and Fl::wait() then simply runs out of windows to wait for. Nothing
+    // else hides this window except the paths above, so a hidden monitor means
+    // the human watching has finished watching.
     visible_ = false;
+    closed_ = true;
+    Fl::remove_timeout(onTimeout, this);
     break;
 
   default:
