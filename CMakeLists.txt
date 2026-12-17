@@ -493,6 +493,7 @@ endif()
 
 if(BUILD_VIEWER)
   add_subdirectory(vncviewer)
+  add_subdirectory(vncmcp)
   add_subdirectory(media)
 endif()
 

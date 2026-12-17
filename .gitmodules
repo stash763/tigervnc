@@ -1,0 +1,3 @@
+[submodule "3rdparty/cpp-mcp"]
+	path = 3rdparty/cpp-mcp
+	url = https://github.com/hkr04/cpp-mcp.git
