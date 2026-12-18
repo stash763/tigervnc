@@ -68,8 +68,17 @@ bool decodeImage(const void* data, size_t length, Image* out,
                  std::string* error);
 bool decodeImage(const std::string& data, Image* out, std::string* error);
 
-// Nearest neighbour scale down/up, used by the monitor window to fit a large
-// desktop into a modest window without dragging a scaler dependency in.
+// Copies out a rectangle of an image. Anything outside |src| is left out rather
+// than padded, and a rectangle that does not overlap the image at all comes back
+// empty. Used to scale only the part of a desktop a viewer can see.
+Image cropImage(const Image& src, int x, int y, int width, int height);
+
+// Resizes an image, area averaged when shrinking and interpolated when
+// enlarging, used by the monitor window and by scaled screenshots.
+//
+// Nothing here needs an image library: dropping whole rows and columns, which
+// is what nearest neighbour does, loses the stems of small text and makes a
+// remote desktop unreadable, and that is the one thing a screenshot has to be.
 Image scaleImage(const Image& src, int width, int height);
 
 // Result of a template search.

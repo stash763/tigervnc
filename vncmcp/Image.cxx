@@ -329,30 +329,217 @@ bool vncmcp::decodeImage(const std::string& data, Image* out,
   return decodeImage(data.data(), data.size(), out, error);
 }
 
+Image vncmcp::cropImage(const Image& src, int x, int y, int width, int height)
+{
+  if (src.empty())
+    return Image();
+
+  // Partly off the edge is normal while scrolling, and the part that is not
+  // there is simply not copied.
+  if (x < 0) {
+    width += x;
+    x = 0;
+  }
+  if (y < 0) {
+    height += y;
+    y = 0;
+  }
+
+  if ((width <= 0) || (height <= 0))
+    return Image();
+
+  if ((x >= src.width) || (y >= src.height))
+    return Image();
+
+  width = std::min(width, src.width - x);
+  height = std::min(height, src.height - y);
+
+  Image dst(width, height);
+
+  for (int row = 0; row < height; row++)
+    memcpy(dst.at(0, row), src.at(x, y + row), (size_t)width * 3);
+
+  return dst;
+}
+
+namespace {
+
+// Where each sample along one axis of a resized image comes from: a run of
+// source samples and how much of each, in 16.16 fixed point, with a reciprocal
+// to divide by when the arithmetic is done.
+//
+// A destination sample covers the source area that maps onto it, and is the
+// average of that area. That one rule does all the work. Shrinking averages more
+// than one source sample, which is the honest answer for a screen: text keeps
+// its darkness and a one pixel line survives being halved, where choosing one
+// source sample per destination sample throws away most of the rows of the
+// desktop and leaves small fonts unreadable. Enlarging averages less than one,
+// so it replicates the sample it lands in and blends the two at a boundary,
+// which is why doubling a 640 x 480 desktop comes out as that desktop, only
+// bigger, and not as a soft version of it.
+class FilterAxis {
+public:
+  FilterAxis(int srcSize, int dstSize)
+    : dstSize_(dstSize), stride_(1)
+  {
+    const double step = (double)srcSize / (double)dstSize;
+
+    // The widest run any destination sample can cover, plus one for the
+    // rounding at its ends.
+    stride_ = std::max(2, (int)std::ceil(step) + 1);
+
+    first_.resize((size_t)dstSize);
+    count_.resize((size_t)dstSize);
+    recip_.resize((size_t)dstSize);
+    weights_.assign((size_t)dstSize * stride_, 0);
+
+    for (int i = 0; i < dstSize; i++) {
+      const double lo = i * step;
+      const double hi = (i + 1) * step;
+
+      int first = clampIndex((int)std::floor(lo), srcSize);
+      int last = clampIndex((int)std::ceil(hi) - 1, srcSize);
+
+      uint32_t total = 0;
+
+      for (int j = first; j <= last; j++) {
+        double overlap = std::min(hi, (double)(j + 1)) - std::max(lo, (double)j);
+        if (overlap <= 0.0)
+          continue;
+
+        uint32_t w = (uint32_t)(overlap * 65536.0 + 0.5);
+        if (w == 0)
+          continue;
+
+        weights_[(size_t)i * stride_ + (size_t)(j - first)] = w;
+        total += w;
+      }
+
+      // Rounding at the edge of a large downscale could in principle leave a
+      // destination sample with nothing to average, and dividing by zero is no
+      // way to answer a screenshot request.
+      if (total == 0) {
+        first = clampIndex((int)(i * step), srcSize);
+        weights_[(size_t)i * stride_] = 65536;
+        total = 65536;
+        last = first;
+      }
+
+      first_[i] = first;
+      count_[i] = last - first + 1;
+
+      // 32 bits of fraction, which is some way beyond what an eight bit colour
+      // can show, and turns the division at the end of a row into a multiply.
+      recip_[i] = ((1ULL << 32) + (uint64_t)total / 2) / (uint64_t)total;
+    }
+  }
+
+  int dstSize() const { return dstSize_; }
+  int first(int i) const { return first_[i]; }
+  int count(int i) const { return count_[i]; }
+  uint64_t reciprocal(int i) const { return recip_[i]; }
+
+  uint32_t weight(int i, int n) const
+  {
+    return weights_[(size_t)i * stride_ + (size_t)n];
+  }
+
+private:
+  static int clampIndex(int i, int size)
+  {
+    if (i < 0)
+      return 0;
+    if (i > size - 1)
+      return size - 1;
+
+    return i;
+  }
+
+  int dstSize_;
+  int stride_;
+
+  std::vector<int> first_;
+  std::vector<int> count_;
+  std::vector<uint64_t> recip_;
+  std::vector<uint32_t> weights_;
+};
+
+// Filters one source row horizontally into a row of the destination width.
+void filterRow(const uint8_t* srow, const FilterAxis& axis, uint8_t* out)
+{
+  for (int x = 0; x < axis.dstSize(); x++) {
+    const int first = axis.first(x);
+    const uint64_t recip = axis.reciprocal(x);
+
+    uint64_t acc[3] = { 0, 0, 0 };
+
+    for (int n = 0, n_count = axis.count(x); n < n_count; n++) {
+      const uint8_t* s = srow + (size_t)(first + n) * 3;
+      const uint32_t w = axis.weight(x, n);
+
+      acc[0] += (uint64_t)s[0] * w;
+      acc[1] += (uint64_t)s[1] * w;
+      acc[2] += (uint64_t)s[2] * w;
+    }
+
+    uint8_t* d = out + (size_t)x * 3;
+
+    d[0] = (uint8_t)((acc[0] * recip + (1ULL << 31)) >> 32);
+    d[1] = (uint8_t)((acc[1] * recip + (1ULL << 31)) >> 32);
+    d[2] = (uint8_t)((acc[2] * recip + (1ULL << 31)) >> 32);
+  }
+}
+
+}
+
 Image vncmcp::scaleImage(const Image& src, int width, int height)
 {
   if ((width <= 0) || (height <= 0))
     return Image();
 
-  if (src.empty() || (width == src.width) || (height == src.height))
+  if (src.empty())
+    return Image();
+
+  if ((width == src.width) && (height == src.height))
     return src;
+
+  const FilterAxis xAxis(src.width, width);
+  const FilterAxis yAxis(src.height, height);
 
   Image dst(width, height);
 
+  // Each output row is the weighted sum of the source rows it covers, and each
+  // of those is filtered horizontally on the way in. The row buffer is reused,
+  // because enlarging makes consecutive output rows cover the same source row.
+  std::vector<uint8_t> row((size_t)width * 3, 0);
+  std::vector<uint64_t> column((size_t)width * 3, 0);
+
   for (int y = 0; y < height; y++) {
-    int sy = (int)(((int64_t)y * src.height) / height);
-    if (sy >= src.height) sy = src.height - 1;
-    const uint8_t* srow = src.at(0, sy);
+    const int firstRow = yAxis.first(y);
+    const uint64_t recip = yAxis.reciprocal(y);
+    int cachedRow = -1;
+
+    for (int n = 0, rows = yAxis.count(y); n < rows; n++) {
+      const uint32_t wy = yAxis.weight(y, n);
+      if (wy == 0)
+        continue;
+
+      const int sy = firstRow + n;
+
+      if (sy != cachedRow) {
+        filterRow(src.at(0, sy), xAxis, &row[0]);
+        cachedRow = sy;
+      }
+
+      for (size_t i = 0; i < row.size(); i++)
+        column[i] += (uint64_t)row[i] * wy;
+    }
+
     uint8_t* drow = dst.at(0, y);
 
-    for (int x = 0; x < width; x++) {
-      int sx = (int)(((int64_t)x * src.width) / width);
-      if (sx >= src.width) sx = src.width - 1;
-      const uint8_t* s = srow + (size_t)sx * 3;
-      uint8_t* d = drow + (size_t)x * 3;
-      d[0] = s[0];
-      d[1] = s[1];
-      d[2] = s[2];
+    for (size_t i = 0; i < row.size(); i++) {
+      drow[i] = (uint8_t)((column[i] * recip + (1ULL << 31)) >> 32);
+      column[i] = 0;
     }
   }
 
