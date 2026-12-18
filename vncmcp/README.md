@@ -15,7 +15,10 @@ benefits from every fix made there.
 A monitor window shows what the agent is doing while it does it: the remote
 screen live, the pointer and clicks overlaid, and a log of every tool call. The
 window is view only. Whoever is watching should not grab the mouse in the middle
-of a test.
+of a test. It is scaled with an area filter rather than nearest neighbour, so
+remote text, including a 16 column by 8 row font from an OS/2 box, can still be
+read in the window. See `The monitor window` below for what a human can do with
+it.
 
 
 Building
@@ -62,6 +65,60 @@ To drive it by hand, or from a script that is not an MCP client:
 
     vnc-mcp -nogui
     {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}
+
+
+The monitor window
+------------------
+
+     ---------------------------------------------------------------------
+      Clear log  [ ]Debug log  [x]Draw cursor  [x]Sessions [x]Log [x]Status   s1 VBoxVNC 1152 x 864
+     ------------------+-----------------------------------------------------
+      s1 os2 1152x864 live  | s1 10.196.88.117:5910  1152x864  61 changes   fit 64%
+                          |
+       sessions           |        the remote screen, live
+                          |
+     ==================+==================================================
+      23:23:30 info   mcp    vnc-mcp 1.16.80 starting
+      23:23:30 action mcp    s1 is connected to 10.196.88.117:5910
+      23:23:41 info   s1     Screen is now 1152 x 864
+     ---------------------------------------------------------------------
+
+The toolbar has the log controls on the left and the three panes' visibility on
+the right; the status line, which is the session's desktop name and size, gives
+way to the buttons when the window is narrow. The row above the picture names
+the session and says how big it is being drawn.
+
+The window is laid out by hand rather than by FLTK's automatic layout, and it
+keeps that way while it is resized: the toolbar keeps its buttons, the panes
+take what is left, and text that no longer fits is shortened instead of
+overlapping.
+
+Things a human can do:
+
+* Drag the vertical divider between the session list and the screen, and the
+  horizontal one above the log. Each stops at a reasonable minimum rather than
+  letting a pane vanish.
+* Click `Sessions`, `Log` or `Status` to hide those parts and give the picture
+  the space. Watching the picture full width is the usual thing to do once a
+  session is open.
+* Turn `Debug log` on to see the debug level messages the agent's calls produce,
+  and `Draw cursor` off to stop the overlay drawing a pointer that the server
+  reports for its own local cursor.
+* Scroll the wheel over the picture to pan when it is bigger than its pane.
+* Hold `Ctrl` and scroll to zoom. Zoom is anchored at the pointer, so whatever
+  you are pointing at stays there, and a step goes through fitted on the way.
+* Double click the picture to go back to fitted, which is the quickest way to see
+  the whole desktop again after zooming in.
+* Resize the window, which is allowed down to 640 x 400. The picture keeps its
+  aspect ratio and its zoom, and the caption says what scale it has ended up at.
+
+The caption above the picture says which session is shown, its address, its
+size, how much of it has changed, and what size it is being drawn at. `Ctrl+Q`,
+or closing the window, shuts the server down.
+
+Nothing in the window is an input to the remote machine: the pointer and the
+click rings are drawn over the picture, and the picture is only ever what the
+server sent.
 
 
 Talking to OpenCode
@@ -215,10 +272,10 @@ How it is put together
     Tools.cxx          The MCP tool schemas and their handlers
     Session.h/.cxx     One RFB connection: a thread, the framebuffer, input
     SessionManager.h/.cxx  The id to session map and stored snapshots
-    Image.h/.cxx       RGB images, PNG and JPEG encoding, template matching
+    Image.h/.cxx       RGB images, scaling, PNG and JPEG, template matching
     Keysyms.h/.cxx     Key names to XF86 keysyms, and UTF-8 to keysyms
     ActivityLog.h/.cxx The log the monitor window shows
-    MonitorWindow.h/.cxx   The FLTK window: sessions, screen, log
+    MonitorWindow.h/.cxx   The FLTK window: sessions, screen, log, its own layout
     X11Probe.h/.cxx    Whether an X display can be reached
 
 The FLTK window keeps the main thread, as FLTK requires. The MCP stdio loop runs
@@ -228,3 +285,13 @@ connection thread, so a tool handler never writes to a socket the RFB library is
 using. `Session`'s `dataMutex_` is held for the whole of `processMsg()`, which
 means every `rfb::CConnection` callback runs with it held and must not take it
 again.
+
+The framebuffer is kept in whatever pixel format the server chose and is only
+converted when something asks for an image, so `setPF()` is never negotiated and
+a server that refuses it is not a problem. The monitor scales only the part of
+the desktop that is actually visible, which is what keeps a 400% view of a large
+desktop from costing a picture the size of the wall. `scaleImage()` is a separable
+box filter: one pass along the rows, one down the columns, in 16.16 fixed point,
+with a cached result per frame and window placement, so a redraw of an unchanged
+screen costs a blit. The same filter is what `vnc_screenshot`'s `scale` argument
+uses.

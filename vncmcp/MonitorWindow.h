@@ -23,7 +23,7 @@
 #include <string>
 
 #include <FL/Fl.H>
-#include <FL/Fl_Window.H>
+#include <FL/Fl_Double_Window.H>
 
 #include "Session.h"
 
@@ -33,6 +33,7 @@ class Fl_Button;
 class Fl_Check_Button;
 class LogView;
 class ScreenView;
+class Splitter;
 
 namespace vncmcp {
 
@@ -44,10 +45,16 @@ namespace vncmcp {
 // rate, and only when a session reports new updates, which keeps the monitor
 // from competing with the test for bandwidth.
 //
-// The window is deliberately view only. Letting a second pair of hands drive
-// the same desktop while an automated test is clicking around produces results
-// nobody can explain.
-class MonitorWindow : public Fl_Window {
+// Every part of the layout is the human's to change: the window resizes, the
+// two dividers drag, and the list, the status line and the log can each be put
+// away when they are not what is being looked at. The sizes are remembered
+// while the program runs.
+//
+// It is double buffered, because a picture that is redrawn twelve times a
+// second flickers on X11 otherwise, and it is deliberately view only. Letting a
+// second pair of hands drive the same desktop while an automated test is
+// clicking around produces results nobody can explain.
+class MonitorWindow : public Fl_Double_Window {
 public:
   MonitorWindow();
   ~MonitorWindow() override;
@@ -69,9 +76,20 @@ protected:
   void resize(int x, int y, int w, int h) override;
 
 private:
+  // Lays the widgets out around the current divider positions and the panes
+  // that are switched on. Called whenever either changes, which is why nothing
+  // caches a geometry.
   void arrange();
+
+  // Resizes a child and cleans up after it. FLTK damages what a resized widget
+  // occupies afterwards, but not the area it has just left, so dragging a
+  // divider fills the window with ghost images of frames that are no longer
+  // there. Every move in arrange() goes through here.
+  void moveTo(Fl_Widget* widget, int x, int y, int w, int h);
+
   void updateSessions();
   void updateView();
+  void setStatus(const std::string& text);
 
   // Marks the window as closed and takes it off screen. Everything that ends a
   // session with the monitor goes through here, and main watches closed().
@@ -85,6 +103,12 @@ private:
   static void onClear(Fl_Widget*, void* data);
   static void onVerbose(Fl_Widget*, void* data);
   static void onCursorToggled(Fl_Widget*, void* data);
+  static void onShowToggled(Fl_Widget*, void* data);
+
+  // Dragging one of the two dividers. Both are passed the new position of the
+  // pointer in window coordinates.
+  static void onSplitList(Fl_Widget*, void* data);
+  static void onSplitLog(Fl_Widget*, void* data);
 
   // Global event handler, registered with Fl::add_handler, for Ctrl+Q.
   static int onGlobalEvent(int event);
@@ -98,6 +122,11 @@ private:
   Fl_Button* clearButton_;
   Fl_Check_Button* verboseButton_;
   Fl_Check_Button* drawCursorButton_;
+  Fl_Check_Button* showListButton_;
+  Fl_Check_Button* showLogButton_;
+  Fl_Check_Button* showStatusButton_;
+  Splitter* listSplit_;
+  Splitter* logSplit_;
 
   // Which session the picture is of. Empty means "whatever there is", which is
   // what keeps the single machine case free of bookkeeping.
@@ -106,6 +135,19 @@ private:
   uint64_t lastLogRevision_;
   uint64_t lastUpdateCount_;
   int ticksUntilSessionScan_;
+
+  // The layout as the human left it, so that resizing the window or hiding a
+  // pane does not undo work.
+  int listWidth_;
+  int logHeight_;
+  bool showList_;
+  bool showLog_;
+  bool showStatus_;
+
+  // Last text of the status line. copy_label() always damages the widget, and
+  // this is called on every refresh whether it changed or not.
+  std::string statusText_;
+
   bool drawCursor_;
   bool closed_;
   bool visible_;

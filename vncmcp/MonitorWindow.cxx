@@ -61,33 +61,147 @@ static const int64_t kMarkerLifetimeMs = 4000;
 static const int kLogLineHeight = 14;
 static const int kCaptionHeight = 18;
 
+// The chrome of the window: the border around everything, the toolbar, and the
+// two draggable dividers.
+static const int kMargin = 4;
+static const int kToolbarHeight = 22;
+static const int kToolbarGap = 4;
+static const int kSplitterWidth = 7;
+
+// What the dividers refuse to be dragged past. A pane that can vanish entirely
+// is what the buttons next to the toolbar are for, not an accident.
+static const int kMinListWidth = 120;
+static const int kMinLogHeight = 40;
+
+// How wide a window has to be before there is room for the status line as well
+// as the buttons.
+static const int kMinStatusWidth = 140;
+
+// The width of each toolbar button. These are numbers rather than the widgets'
+// own widths, because FLTK scales a window's children when the window is
+// resized, so asking a widget how wide it is answers with whatever the last
+// resize left it at, and the toolbar creeps smaller every time the window is
+// dragged.
+static const int kClearLogWidth = 86;
+static const int kVerboseWidth = 104;
+static const int kDrawCursorWidth = 118;
+static const int kShowListWidth = 100;
+static const int kShowLogWidth = 70;
+static const int kShowStatusWidth = 92;
+
 // A dark grey that is not one of the FLTK 1.3 named colours.
 static inline Fl_Color darkGrey(int v)
 {
   return fl_rgb_color((uchar)v, (uchar)v, (uchar)v);
 }
 
+// A string that fits in |width| pixels at the current font, with an ellipsis
+// when it does not fit whole. Anything drawn inside a pane has to reckon with
+// the pane being narrower than the text.
+static std::string fitText(const std::string& text, int width)
+{
+  if (width <= 12)
+    return std::string();
+
+  if (fl_width(text.c_str()) <= width)
+    return text;
+
+  const char* ellipsis = "...";
+  int ellipsisWidth = (int)fl_width(ellipsis);
+
+  std::string fitted = text;
+
+  while (!fitted.empty() &&
+         fl_width(fitted.c_str()) + ellipsisWidth > width)
+    fitted.erase(fitted.size() - 1);
+
+  return fitted + ellipsis;
+}
+
 /* ================================================================== *
  * The framebuffer pane                                               *
  * ================================================================== */
 
-// Draws one session's framebuffer, scaled down to fit but never up: stretching
-// a 1024 x 768 desktop across a large window looks impressive and tells lies
-// about where the pixels are.
+// The zoom levels Ctrl+Wheel walks through. Zero is not a percentage but "fit
+// the pane", which is where a monitor window wants to start.
+static const int kZoomLevels[] = { 0, 25, 33, 50, 67, 75, 100, 150, 200, 300, 400 };
+
+// Fitting enlarges by whole pixels up to this much, because an exact multiple
+// of the source is the only enlargement that says nothing false about pixels.
+static const int kMaxFitUpscale = 4;
+
+// How far one wheel notch moves the picture, in screen pixels.
+static const int kScrollStep = 48;
+
+// Which of the three shades an interaction marker is drawn in, and zero once it
+// has faded out.
+static int markerBand(const Session::Marker& marker)
+{
+  if (!marker.valid)
+    return -1;
+
+  int64_t age = epochMs() - marker.timeMs;
+
+  if (age > kMarkerLifetimeMs)
+    return 0;
+  if (age < 1500)
+    return 3;
+  if (age < 3000)
+    return 2;
+
+  return 1;
+}
+
+// One frame's worth of the mapping between the remote screen and this widget:
+// which part of the desktop is drawn, at what size, and where it lands.
+struct Placement {
+  double scale;
+
+  int srcX;
+  int srcY;
+  int srcW;
+  int srcH;
+
+  int dstX;
+  int dstY;
+  int dstW;
+  int dstH;
+};
+
+// The picture.
 //
-// The scaling happens inside draw() rather than when the frame is grabbed, so
-// that resizing the window re-scales by itself and a frame is scaled exactly
-// once per real redraw.
+// Draws one session's framebuffer, fitted to the pane by default. Shrinking uses
+// an area averaging filter, so a desktop bigger than the window is still
+// readable instead of a half of everything thrown away, and enlarging by whole
+// pixels stays exactly the desktop it came from. Ctrl+Wheel picks an explicit
+// zoom, the wheel scrolls a picture that is bigger than the pane, and double
+// clicking goes back to fitted.
+//
+// Only the visible part of the framebuffer is ever copied and scaled, which is
+// what keeps a 2560 x 1440 desktop at 400% costing the window rather than
+// several hundred megabytes, and the result is cached, so a redraw that is only
+// there because a marker faded does no resampling at all.
 class ScreenView : public Fl_Widget {
 public:
   ScreenView(int x, int y, int w, int h)
     : Fl_Widget(x, y, w, h),
       haveFrame_(false),
+      frameRevision_(0),
+      cacheRevision_(0),
+      cacheSrcX_(-1),
+      cacheSrcY_(-1),
+      cacheSrcW_(-1),
+      cacheSrcH_(-1),
+      marker_(),
+      drawnBand_(-1),
       pointerValid_(false),
       pointerX_(0),
       pointerY_(0),
       screenWidth_(0),
-      screenHeight_(0)
+      screenHeight_(0),
+      zoom_(0),
+      scrollX_(0),
+      scrollY_(0)
   {
     box(FL_DOWN_BOX);
     color(darkGrey(24));
@@ -97,6 +211,9 @@ public:
   {
     frame_ = frame;
     haveFrame_ = !frame_.empty();
+    frameRevision_++;
+
+    clampScroll();
     damage(FL_DAMAGE_ALL);
   }
 
@@ -104,6 +221,9 @@ public:
   {
     frame_ = Image();
     haveFrame_ = false;
+    scrollX_ = 0;
+    scrollY_ = 0;
+
     damage(FL_DAMAGE_ALL);
   }
 
@@ -138,6 +258,66 @@ public:
     damage(FL_DAMAGE_ALL);
   }
 
+  // Called on the window's timer. A fading marker is the only thing here that
+  // needs a redraw while the remote screen is perfectly still, and only when it
+  // changes shade.
+  void tick()
+  {
+    if (markerBand(marker_) != drawnBand_)
+      damage(FL_DAMAGE_ALL);
+  }
+
+protected:
+  int handle(int event) override
+  {
+    switch (event) {
+    case FL_ENTER:
+      return 1;
+
+    case FL_MOUSEWHEEL:
+      {
+        const int dx = Fl::event_dx();
+        const int dy = Fl::event_dy();
+
+        if ((dx == 0) && (dy == 0))
+          return 1;
+
+        // Zooming with the wheel alone would be a trap for anybody trying to
+        // scroll, so it is Ctrl+Wheel, and the plain wheel only reaches for the
+        // zoom when there is nothing left to scroll.
+        if (Fl::event_ctrl() || !scrollable())
+          zoomAt(Fl::event_x(), Fl::event_y(), (dy != 0) ? (dy < 0) : (dx > 0));
+        else
+          scrollBy(dx, dy);
+
+        return 1;
+      }
+
+    case FL_PUSH:
+      // Double clicking goes back and forth between the whole desktop and the
+      // desktop at the size its pixels are. FLTK reports a multiple click on the
+      // press rather than as an event of its own, and event_clicks() counts the
+      // clicks before this one.
+      if (Fl::event_clicks() == 1) {
+        setZoom(zoom_ == 100 ? 0 : 100);
+        return 1;
+      }
+      return Fl_Widget::handle(event);
+
+    default:
+      return Fl_Widget::handle(event);
+    }
+  }
+
+public:
+  // Public, as in Fl_Widget, because the window is what lays this pane out.
+  void resize(int x, int y, int w, int h) override
+  {
+    Fl_Widget::resize(x, y, w, h);
+
+    clampScroll();
+  }
+
 protected:
   void draw() override
   {
@@ -149,35 +329,235 @@ protected:
       return;
     }
 
-    // Where the picture goes, letterboxed inside the pane below the caption.
-    int availW = std::max(1, w() - 8);
-    int availH = std::max(1, h() - kCaptionHeight - 8);
+    Placement p = place(currentScale(), scrollX_, scrollY_);
 
-    double scale = std::min((double)availW / frame_.width,
-                            (double)availH / frame_.height);
-    if (scale > 1.0)
-      scale = 1.0;
+    if (!cacheMatches(p)) {
+      Image visible = cropImage(frame_, p.srcX, p.srcY, p.srcW, p.srcH);
 
-    int dw = std::max(1, (int)std::lround(frame_.width * scale));
-    int dh = std::max(1, (int)std::lround(frame_.height * scale));
+      if (!visible.empty())
+        scaled_ = scaleImage(visible, p.dstW, p.dstH);
+      else
+        scaled_ = Image();
 
-    int dx = x() + 4 + (availW - dw) / 2;
-    int dy = y() + kCaptionHeight + 4 + (availH - dh) / 2;
+      cacheRevision_ = frameRevision_;
+      cacheSrcX_ = p.srcX;
+      cacheSrcY_ = p.srcY;
+      cacheSrcW_ = p.srcW;
+      cacheSrcH_ = p.srcH;
+      cacheDstW_ = scaled_.width;
+      cacheDstH_ = scaled_.height;
+    }
 
-    Image scaled = frame_;
-    if ((dw != frame_.width) || (dh != frame_.height))
-      scaled = scaleImage(frame_, dw, dh);
-
-    fl_draw_image(&scaled.pixels[0], dx, dy, scaled.width, scaled.height, 3);
+    if (!scaled_.empty()) {
+      fl_draw_image(&scaled_.pixels[0], p.dstX, p.dstY, scaled_.width,
+                    scaled_.height, 3);
+    }
 
     fl_color(FL_DARK2);
-    fl_rect(dx - 1, dy - 1, dw + 2, dh + 2);
+    fl_rect(p.dstX - 1, p.dstY - 1, p.dstW + 2, p.dstH + 2);
 
-    drawOverlay(dx, dy, dw, dh);
-    drawCaption();
+    drawOverlay(p);
+    drawCaption(p);
   }
 
 private:
+  void setZoom(int percent)
+  {
+    if (zoom_ == percent)
+      return;
+
+    zoom_ = percent;
+
+    clampScroll();
+    damage(FL_DAMAGE_ALL);
+  }
+
+  // The pane the picture goes in: the widget minus its frame and the caption.
+  void interior(int& width, int& height) const
+  {
+    width = std::max(1, w() - 4);
+    height = std::max(1, h() - kCaptionHeight - 4);
+  }
+
+  double currentScale() const
+  {
+    if (zoom_ != 0)
+      return std::max(0.05, zoom_ / 100.0);
+
+    if (!haveFrame_)
+      return 1.0;
+
+    int availW, availH;
+    interior(availW, availH);
+
+    double scale = std::min((double)availW / frame_.width,
+                           (double)availH / frame_.height);
+
+    if (scale >= 1.0)
+      return std::min((double)(int)scale, (double)kMaxFitUpscale);
+
+    return std::max(scale, 0.05);
+  }
+
+  // Maps a scale and a scroll offset, in source pixels, onto the widget. The
+  // picture, the pointer cross and the marker all come through here, so that
+  // they can never disagree about where a remote pixel is.
+  Placement place(double scale, int scrollX, int scrollY) const
+  {
+    int availW, availH;
+    interior(availW, availH);
+
+    Placement p;
+    p.scale = scale;
+
+    double fullWidth = frame_.width * scale;
+    double fullHeight = frame_.height * scale;
+
+    if (fullWidth <= availW) {
+      p.srcX = 0;
+      p.srcW = frame_.width;
+    } else {
+      p.srcX = scrollX;
+      p.srcW = std::min(frame_.width - scrollX,
+                        (int)std::ceil(availW / scale) + 1);
+    }
+
+    if (fullHeight <= availH) {
+      p.srcY = 0;
+      p.srcH = frame_.height;
+    } else {
+      p.srcY = scrollY;
+      p.srcH = std::min(frame_.height - scrollY,
+                        (int)std::ceil(availH / scale) + 1);
+    }
+
+    p.srcW = std::max(1, std::min(p.srcW, frame_.width - p.srcX));
+    p.srcH = std::max(1, std::min(p.srcH, frame_.height - p.srcY));
+
+    p.dstW = std::max(1, (int)std::lround(p.srcW * scale));
+    p.dstH = std::max(1, (int)std::lround(p.srcH * scale));
+
+    p.dstX = x() + 2 + (fullWidth <= availW
+                          ? (availW - (int)std::lround(fullWidth)) / 2
+                          : -(int)std::lround(p.srcX * scale));
+    p.dstY = y() + kCaptionHeight + 2 + (fullHeight <= availH
+                          ? (availH - (int)std::lround(fullHeight)) / 2
+                          : -(int)std::lround(p.srcY * scale));
+
+    return p;
+  }
+
+  bool scrollable() const
+  {
+    if (!haveFrame_)
+      return false;
+
+    double scale = currentScale();
+
+    int availW, availH;
+    interior(availW, availH);
+
+    return (frame_.width * scale > availW) || (frame_.height * scale > availH);
+  }
+
+  void clampScroll()
+  {
+    if (!haveFrame_) {
+      scrollX_ = 0;
+      scrollY_ = 0;
+      return;
+    }
+
+    int availW, availH;
+    interior(availW, availH);
+
+    double scale = currentScale();
+
+    // What is on screen, in source pixels, is the pane divided by the scale.
+    int visibleW = (int)std::ceil(availW / scale);
+    int visibleH = (int)std::ceil(availH / scale);
+
+    scrollX_ = std::min(std::max(scrollX_, 0),
+                        std::max(0, frame_.width - visibleW));
+    scrollY_ = std::min(std::max(scrollY_, 0),
+                        std::max(0, frame_.height - visibleH));
+  }
+
+  void scrollBy(int notchesX, int notchesY)
+  {
+    // Wheel notches are the same distance to the hand whatever the zoom, so the
+    // scroll is measured on screen and converted to source pixels.
+    int step = std::max(1, (int)std::lround((double)kScrollStep / currentScale()));
+
+    scrollX_ += notchesX * step;
+    scrollY_ += notchesY * step;
+
+    clampScroll();
+    damage(FL_DAMAGE_ALL);
+  }
+
+  // Steps the zoom up or down, keeping the remote point under the pointer under
+  // the pointer, which is the whole reason a wheel is a decent way to zoom.
+  void zoomAt(int widgetX, int widgetY, bool bigger)
+  {
+    const int levels = (int)(sizeof(kZoomLevels) / sizeof(kZoomLevels[0]));
+
+    int at = 0;
+    for (int i = 0; i < levels; i++) {
+      if (kZoomLevels[i] == zoom_) {
+        at = i;
+        break;
+      }
+    }
+
+    if (bigger)
+      at = std::min(levels - 1, at + 1);
+    else
+      at = std::max(0, at - 1);
+
+    if (kZoomLevels[at] == zoom_)
+      return;
+
+    Placement before = place(currentScale(), scrollX_, scrollY_);
+
+    double anchorX = before.srcX + (double)(widgetX - before.dstX) / before.scale;
+    double anchorY = before.srcY + (double)(widgetY - before.dstY) / before.scale;
+
+    zoom_ = kZoomLevels[at];
+
+    clampScroll();
+
+    // Now aim the scroll at the same remote point for the new scale. Only the
+    // axes that actually scroll have an offset to fix up.
+    if (haveFrame_) {
+      int availW, availH;
+      interior(availW, availH);
+
+      double scale = currentScale();
+
+      if (frame_.width * scale > availW)
+        scrollX_ = (int)std::lround(anchorX -
+                                    (double)(widgetX - x() - 2) / scale);
+
+      if (frame_.height * scale > availH)
+        scrollY_ = (int)std::lround(anchorY - (double)(widgetY - y() -
+                                                       kCaptionHeight - 2) /
+                                        scale);
+    }
+
+    clampScroll();
+    damage(FL_DAMAGE_ALL);
+  }
+
+  bool cacheMatches(const Placement& p) const
+  {
+    return (cacheRevision_ == frameRevision_) &&
+           (cacheSrcX_ == p.srcX) && (cacheSrcY_ == p.srcY) &&
+           (cacheSrcW_ == p.srcW) && (cacheSrcH_ == p.srcH) &&
+           (cacheDstW_ == p.dstW) && (cacheDstH_ == p.dstH) &&
+           !scaled_.empty();
+  }
+
   // The centred paragraph shown instead of a picture.
   void drawMessage()
   {
@@ -210,7 +590,7 @@ private:
     }
   }
 
-  void drawCaption()
+  void drawCaption(const Placement& p)
   {
     // A strip along the top edge, so that the text stays readable whatever the
     // remote application is showing underneath it.
@@ -218,34 +598,53 @@ private:
     fl_rectf(x(), y(), w(), kCaptionHeight - 1);
 
     fl_font(FL_HELVETICA_BOLD, 10);
+
+    // How big the picture is being drawn, and how to change it, because none of
+    // this is discoverable from the picture itself.
+    char scale[64];
+
+    if (!haveFrame_)
+      scale[0] = '\0';
+    else if (zoom_ != 0)
+      snprintf(scale, sizeof(scale), "%d%%  wheel scrolls, double click fits",
+               (int)std::lround(p.scale * 100.0));
+    else if (p.scale > 1.001)
+      snprintf(scale, sizeof(scale), "fit %.0f%%  ctrl+wheel zooms",
+               p.scale * 100.0);
+    else if (p.scale < 0.999)
+      snprintf(scale, sizeof(scale), "fit %d%%  ctrl+wheel zooms",
+               (int)std::lround(p.scale * 100.0));
+    else
+      snprintf(scale, sizeof(scale), "actual size  ctrl+wheel zooms");
+
+    int scaleWidth = scale[0] != '\0' ? (int)fl_width(scale) + 12 : 0;
+
+    // Which of the two gives way: what the picture is drawn at is the thing you
+    // cannot tell by looking at it, so the session name is the one that gets
+    // shortened.
+    std::string caption = fitText(caption_, w() - scaleWidth - 12);
+
     fl_color(FL_WHITE);
-    fl_draw(caption_.c_str(), x() + 6, y() + 13);
+    fl_draw(caption.c_str(), x() + 6, y() + 13);
 
-    if ((screenWidth_ > 0) &&
-        ((frame_.width != screenWidth_) || (frame_.height != screenHeight_))) {
-      char text[96];
-      snprintf(text, sizeof(text), "%d x %d of %d x %d",
-               frame_.width, frame_.height, screenWidth_, screenHeight_);
-
-      int tw = fl_width(text);
+    if (scale[0] != '\0') {
       fl_color(FL_LIGHT1);
-      fl_draw(text, x() + w() - tw - 6, y() + 13);
+      fl_draw(scale, x() + w() - fl_width(scale) - 6, y() + 13);
     }
   }
 
-  void drawOverlay(int px_, int py_, int pw, int ph)
+  void drawOverlay(const Placement& p)
   {
     if ((screenWidth_ <= 0) || (screenHeight_ <= 0))
       return;
 
-    double sx = (double)pw / screenWidth_;
-    double sy = (double)ph / screenHeight_;
+    // Where a point of the remote screen is drawn. The scale is the same on both
+    // axes because the picture is never stretched.
+    double scale = p.scale;
 
-    // Where we told the server the pointer is. The server may report something
-    // else, and seeing the two disagree is half of debugging a test.
     if (pointerValid_) {
-      int px = px_ + (int)std::lround(pointerX_ * sx);
-      int py = py_ + (int)std::lround(pointerY_ * sy);
+      int px = p.dstX + (int)std::lround((pointerX_ - p.srcX) * scale);
+      int py = p.dstY + (int)std::lround((pointerY_ - p.srcY) * scale);
 
       fl_color(FL_CYAN);
       fl_line_style(FL_SOLID, 1);
@@ -255,21 +654,18 @@ private:
       fl_line(px, py + 3, px, py + 8);
     }
 
-    if (!marker_.valid)
+    int band = markerBand(marker_);
+    if (band <= 0)
       return;
 
-    int64_t age = epochMs() - marker_.timeMs;
-    if (age > kMarkerLifetimeMs)
-      return;
-
-    int px = px_ + (int)std::lround(marker_.x * sx);
-    int py = py_ + (int)std::lround(marker_.y * sy);
+    int px = p.dstX + (int)std::lround((marker_.x - p.srcX) * scale);
+    int py = p.dstY + (int)std::lround((marker_.y - p.srcY) * scale);
 
     // Fades as it ages, so the newest action stands out but is still there for
     // a few seconds for anybody glancing over.
-    if (age < 1500)
+    if (band == 3)
       fl_color(FL_YELLOW);
-    else if (age < 3000)
+    else if (band == 2)
       fl_color(FL_DARK_YELLOW);
     else
       fl_color(FL_DARK1);
@@ -290,7 +686,21 @@ private:
   Image frame_;
   bool haveFrame_;
 
+  // The visible part of the frame, scaled, and everything it depends on. Only
+  // recomputed when one of those changes.
+  Image scaled_;
+  unsigned frameRevision_;
+
+  unsigned cacheRevision_;
+  int cacheSrcX_;
+  int cacheSrcY_;
+  int cacheSrcW_;
+  int cacheSrcH_;
+  int cacheDstW_;
+  int cacheDstH_;
+
   Session::Marker marker_;
+  int drawnBand_;
 
   bool pointerValid_;
   int pointerX_;
@@ -298,6 +708,13 @@ private:
 
   int screenWidth_;
   int screenHeight_;
+
+  // Zero means fit to the pane, otherwise a percentage of the real size.
+  int zoom_;
+
+  // Top left source pixel that is drawn, in source pixels.
+  int scrollX_;
+  int scrollY_;
 
   std::string caption_;
   std::string message_;
@@ -442,6 +859,105 @@ private:
 };
 
 /* ================================================================== *
+ * A draggable divider                                                *
+ * ================================================================== */
+
+// The bar between two panes, which the human can drag to move it.
+//
+// Fl_Tile does this without any code of one's own, but it works out the size of
+// everything it owns from fractions it keeps to itself, which fights a layout
+// written by hand, and switching one of its panes off is more trouble than the
+// widget is worth. The drag is a dozen lines and the window keeps the numbers.
+class Splitter : public Fl_Widget {
+public:
+  // Which way the bar runs. A vertical bar divides left from right, and is what
+  // goes between the session list and the picture.
+  Splitter(bool vertical, Fl_Callback* cb, void* data)
+    : Fl_Widget(0, 0, 0, 0),
+      vertical_(vertical),
+      callback_(cb),
+      userData_(data),
+      grab_(0)
+  {
+    box(FL_FLAT_BOX);
+    color(darkGrey(30));
+  }
+
+  // How far inside the bar the pointer grabbed it, so that the window can put
+  // the bar back under the pointer instead of under the middle of it.
+  int grab() const { return grab_; }
+
+protected:
+  int handle(int event) override
+  {
+    switch (event) {
+    case FL_ENTER:
+      // FLTK puts cursors on windows, not on widgets, so the window is told what
+      // to show while the pointer is on the bar and reminded otherwise when it
+      // leaves. This window has one pointer and two splitters, which is a case
+      // simple enough to manage by hand.
+      if (window() != nullptr)
+        window()->cursor(vertical_ ? FL_CURSOR_WE : FL_CURSOR_NS);
+      return 1;
+
+    case FL_LEAVE:
+      if (window() != nullptr)
+        window()->cursor(FL_CURSOR_DEFAULT);
+      return 1;
+
+    case FL_PUSH:
+      if (Fl::event_button() != FL_LEFT_MOUSE)
+        return 0;
+
+      grab_ = Fl::event_x() - x();
+      if (!vertical_)
+        grab_ = Fl::event_y() - y();
+
+      // Returning one from a press is all the grab FLTK has: the drags and the
+      // release that follow come here whatever is underneath the pointer, which
+      // is lucky, because a divider is exactly where two panes meet.
+      if (callback_ != nullptr)
+        callback_(this, userData_);
+      return 1;
+
+    case FL_DRAG:
+      if (callback_ != nullptr)
+        callback_(this, userData_);
+      return 1;
+
+    default:
+      return Fl_Widget::handle(event);
+    }
+  }
+
+  void draw() override
+  {
+    draw_box();
+
+    // Three dashes, so it reads as something to pull rather than a line that
+    // happens to be there.
+    fl_color(darkGrey(120));
+
+    int cx = x() + w() / 2;
+    int cy = y() + h() / 2;
+
+    if (vertical_) {
+      for (int i = -1; i <= 1; i++)
+        fl_line(cx, cy + i * 4 - 1, cx, cy + i * 4 + 1);
+    } else {
+      for (int i = -1; i <= 1; i++)
+        fl_line(cx + i * 4 - 1, cy, cx + i * 4 + 1, cy);
+    }
+  }
+
+private:
+  bool vertical_;
+  Fl_Callback* callback_;
+  void* userData_;
+  int grab_;
+};
+
+/* ================================================================== *
  * The monitor window                                                 *
  * ================================================================== */
 
@@ -452,7 +968,7 @@ private:
 static MonitorWindow* monitorSelf = nullptr;
 
 MonitorWindow::MonitorWindow()
-  : Fl_Window(1200, 840, nullptr),
+  : Fl_Double_Window(1200, 840, nullptr),
     sessionList_(nullptr),
     view_(nullptr),
     log_(nullptr),
@@ -460,35 +976,71 @@ MonitorWindow::MonitorWindow()
     clearButton_(nullptr),
     verboseButton_(nullptr),
     drawCursorButton_(nullptr),
+    showListButton_(nullptr),
+    showLogButton_(nullptr),
+    showStatusButton_(nullptr),
+    listSplit_(nullptr),
+    logSplit_(nullptr),
     selected_(),
     lastLogRevision_(0),
     lastUpdateCount_(0),
     ticksUntilSessionScan_(0),
+    listWidth_(240),
+    logHeight_(220),
+    showList_(true),
+    showLog_(true),
+    showStatus_(true),
+    statusText_(),
     drawCursor_(true),
     closed_(false),
     visible_(false)
 {
   copy_label(PACKAGE_NAME " MCP Monitor");
 
+  // A window with no resizable child is not resizable at all in FLTK, and
+  // size_range() is what tells the window manager to drop the fixed size hint,
+  // so a monitor that cannot be enlarged is both of these things.
+  size_range(640, 400);
+
   begin();
 
-  status_ = new Fl_Box(0, 0, 10, 22, "Waiting for a connection...");
+  status_ = new Fl_Box(0, 0, 10, kToolbarHeight, "Waiting for a connection...");
   status_->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
   status_->labelsize(11);
   status_->labelcolor(FL_WHITE);
   status_->color(darkGrey(16));
   status_->box(FL_FLAT_BOX);
 
-  clearButton_ = new Fl_Button(0, 0, 86, 22, "Clear log");
+  clearButton_ = new Fl_Button(0, 0, 86, kToolbarHeight, "Clear log");
   clearButton_->callback(onClear, this);
 
-  verboseButton_ = new Fl_Check_Button(0, 0, 110, 22, "Debug log");
+  verboseButton_ = new Fl_Check_Button(0, 0, 104, kToolbarHeight, "Debug log");
   verboseButton_->callback(onVerbose, this);
   verboseButton_->value(ActivityLog::get().verbose() ? 1 : 0);
 
-  drawCursorButton_ = new Fl_Check_Button(0, 0, 120, 22, "Draw cursor");
+  drawCursorButton_ = new Fl_Check_Button(0, 0, 118, kToolbarHeight,
+                                          "Draw cursor");
   drawCursorButton_->callback(onCursorToggled, this);
   drawCursorButton_->value(1);
+
+  // What is on screen is the human's business, not the agent's, so each of the
+  // three surrounding panes can be put away when it is in the way.
+  showListButton_ = new Fl_Check_Button(0, 0, 100, kToolbarHeight, "Sessions");
+  showListButton_->callback(onShowToggled, this);
+  showListButton_->value(1);
+
+  showLogButton_ = new Fl_Check_Button(0, 0, 70, kToolbarHeight, "Log");
+  showLogButton_->callback(onShowToggled, this);
+  showLogButton_->value(1);
+
+  showStatusButton_ = new Fl_Check_Button(0, 0, 92, kToolbarHeight, "Status");
+  showStatusButton_->callback(onShowToggled, this);
+  showStatusButton_->value(1);
+
+  showListButton_->copy_tooltip("Show or hide the list of VNC sessions");
+  showLogButton_->copy_tooltip("Show or hide the log of what the agent does");
+  showStatusButton_->copy_tooltip("Show or hide the status line");
+  drawCursorButton_->copy_tooltip("Draw the remote pointer on the picture");
 
   sessionList_ = new Fl_Browser(0, 0, 10, 10);
   sessionList_->type(FL_HOLD_BROWSER);
@@ -501,7 +1053,16 @@ MonitorWindow::MonitorWindow()
 
   log_ = new LogView(0, 0, 10, 10);
 
+  listSplit_ = new Splitter(true, onSplitList, this);
+  logSplit_ = new Splitter(false, onSplitLog, this);
+
+  listSplit_->copy_tooltip("Drag to make the session list wider");
+  logSplit_->copy_tooltip("Drag to make the log taller");
+
   end();
+
+  // The picture is the thing worth making bigger when the window is.
+  resizable(view_);
 
   // For Ctrl+Q; see onGlobalEvent().
   monitorSelf = this;
@@ -527,35 +1088,136 @@ void MonitorWindow::showUp()
   Fl::add_timeout(kRefreshInterval, onTimeout, this);
 }
 
+void MonitorWindow::moveTo(Fl_Widget* widget, int x, int y, int w, int h)
+{
+  if ((widget->x() == x) && (widget->y() == y) &&
+      (widget->w() == w) && (widget->h() == h))
+    return;
+
+  // The rectangle covered before and after together, so that whatever used to be
+  // there is painted over rather than left behind.
+  const int left = std::min(widget->x(), x);
+  const int top = std::min(widget->y(), y);
+  const int right = std::max(widget->x() + widget->w(), x + w);
+  const int bottom = std::max(widget->y() + widget->h(), y + h);
+
+  widget->resize(x, y, w, h);
+
+  // Nothing to clean up before the window has ever been on screen, and FLTK
+  // ignores damage to a window that is not mapped anyway.
+  if (shown())
+    damage(FL_DAMAGE_ALL, left, top, right - left, bottom - top);
+}
+
 void MonitorWindow::arrange()
 {
   // resize() places as well as sizes, and Fl_Browser_ has its own one argument
   // position() for scrolling, so positions are set through resize() here.
-  const int left = 4;
-  const int right = w() - 4;
-  const int listW = 240;
+  const int right = w() - kMargin;
 
-  int top = 4;
+  // The toolbar, laid out left to right because six fixed positions turn into
+  // a puzzle the moment one of them changes.
+  int x = kMargin;
 
-  clearButton_->resize(left, top, 86, 22);
-  verboseButton_->resize(left + 92, top, 110, 22);
-  drawCursorButton_->resize(left + 210, top, 120, 22);
+  moveTo(clearButton_, x, kMargin, kClearLogWidth, kToolbarHeight);
+  x += kClearLogWidth + kToolbarGap;
 
-  status_->resize(left + 340, top, std::max(50, right - (left + 340)), 22);
+  moveTo(verboseButton_, x, kMargin, kVerboseWidth, kToolbarHeight);
+  x += kVerboseWidth + kToolbarGap;
 
-  top += 26;
+  moveTo(drawCursorButton_, x, kMargin, kDrawCursorWidth, kToolbarHeight);
+  x += kDrawCursorWidth + kToolbarGap + kToolbarGap;
 
-  int logH = std::min(260, std::max(80, h() / 4));
-  int logTop = h() - logH - 4;
-  int bodyH = std::max(20, logTop - 4 - top);
+  moveTo(showListButton_, x, kMargin, kShowListWidth, kToolbarHeight);
+  x += kShowListWidth + kToolbarGap;
 
-  sessionList_->resize(left, top, listW, bodyH);
+  moveTo(showLogButton_, x, kMargin, kShowLogWidth, kToolbarHeight);
+  x += kShowLogWidth + kToolbarGap;
 
-  view_->resize(left + listW + 4, top,
-                std::max(20, right - (left + listW + 4)), bodyH);
+  moveTo(showStatusButton_, x, kMargin, kShowStatusWidth, kToolbarHeight);
+  x += kShowStatusWidth + kToolbarGap + kToolbarGap;
 
-  log_->resize(left, logTop, std::max(20, right - left),
-               std::max(20, h() - 4 - logTop));
+  // The status line is a convenience and the buttons are the point of the
+  // toolbar, so when the window is narrow the status gives way rather than
+  // crowding them. Everything it says is in the picture's caption too.
+  if (showStatus_ && (right - x) >= kMinStatusWidth) {
+    status_->show();
+    moveTo(status_, x, kMargin, right - x, kToolbarHeight);
+  } else {
+    status_->hide();
+  }
+
+  int bodyTop = kMargin + kToolbarHeight + kToolbarGap;
+  int bodyBottom = h() - kMargin;
+
+  // The log along the bottom, with its divider above it.
+  if (showLog_) {
+    logHeight_ = std::min(std::max(logHeight_, kMinLogHeight),
+                          std::max(kMinLogHeight, bodyBottom - bodyTop - 120));
+
+    int logTop = bodyBottom - logHeight_;
+
+    log_->show();
+    moveTo(log_, kMargin, logTop, std::max(20, right - kMargin), logHeight_);
+
+    logSplit_->show();
+    moveTo(logSplit_, kMargin, logTop - kSplitterWidth,
+           std::max(20, right - kMargin), kSplitterWidth);
+
+    bodyBottom = logTop - kSplitterWidth;
+  } else {
+    log_->hide();
+    logSplit_->hide();
+  }
+
+  // The session list down the left, with its divider to the right of it.
+  int viewX = kMargin;
+
+  if (showList_) {
+    listWidth_ = std::min(std::max(listWidth_, kMinListWidth),
+                          std::max(kMinListWidth, right - viewX - 160));
+
+    sessionList_->show();
+    moveTo(sessionList_, kMargin, bodyTop, listWidth_,
+           std::max(20, bodyBottom - bodyTop));
+
+    listSplit_->show();
+    moveTo(listSplit_, kMargin + listWidth_, bodyTop, kSplitterWidth,
+           std::max(20, bodyBottom - bodyTop));
+
+    viewX = kMargin + listWidth_ + kSplitterWidth;
+  } else {
+    sessionList_->hide();
+    listSplit_->hide();
+  }
+
+  moveTo(view_, viewX, bodyTop, std::max(20, right - viewX),
+         std::max(20, bodyBottom - bodyTop));
+}
+
+void MonitorWindow::onSplitList(Fl_Widget* widget, void* data)
+{
+  MonitorWindow* self = static_cast<MonitorWindow*>(data);
+  Splitter* split = static_cast<Splitter*>(widget);
+
+  // Where the pointer is, minus how far inside the bar it grabbed, is where the
+  // bar should be, and the list is everything to the left of the bar.
+  self->listWidth_ = Fl::event_x() - split->grab() - kMargin;
+
+  self->arrange();
+}
+
+void MonitorWindow::onSplitLog(Fl_Widget* widget, void* data)
+{
+  MonitorWindow* self = static_cast<MonitorWindow*>(data);
+  Splitter* split = static_cast<Splitter*>(widget);
+
+  // The log runs to the bottom of the window, so its height is whatever is left
+  // once the bar is where the pointer wants it.
+  self->logHeight_ = self->h() - kMargin - kSplitterWidth -
+                     (Fl::event_y() - split->grab());
+
+  self->arrange();
 }
 
 void MonitorWindow::resize(int x, int y, int w, int h)
@@ -661,6 +1323,22 @@ void MonitorWindow::onCursorToggled(Fl_Widget*, void* data)
   self->lastUpdateCount_ = 0;
 }
 
+void MonitorWindow::onShowToggled(Fl_Widget* widget, void* data)
+{
+  MonitorWindow* self = static_cast<MonitorWindow*>(data);
+
+  if (widget == self->showListButton_)
+    self->showList_ = self->showListButton_->value() != 0;
+  else if (widget == self->showLogButton_)
+    self->showLog_ = self->showLogButton_->value() != 0;
+  else if (widget == self->showStatusButton_)
+    self->showStatus_ = self->showStatusButton_->value() != 0;
+
+  // arrange() hides and shows the panes and gives the freed space to the rest.
+  self->arrange();
+  self->view_->redraw();
+}
+
 void MonitorWindow::syncSelection()
 {
   int line = sessionList_->value();
@@ -703,6 +1381,21 @@ void MonitorWindow::refresh()
   }
 
   updateView();
+
+  // The marker fades whether or not the remote screen is doing anything, and
+  // that is the only reason to redraw a still desktop.
+  view_->tick();
+}
+
+void MonitorWindow::setStatus(const std::string& text)
+{
+  // copy_label() always damages the widget, and this is called on every refresh
+  // of a window that is mostly sitting still.
+  if (statusText_ == text)
+    return;
+
+  statusText_ = text;
+  status_->copy_label(text.c_str());
 }
 
 void MonitorWindow::updateSessions()
@@ -716,23 +1409,30 @@ void MonitorWindow::updateSessions()
   for (size_t n = 0; n < sessions.size(); n++) {
     const SessionRef& s = sessions[n];
 
+    // One line per session, not two. Fl_Browser_ scrolls to whatever line is
+    // selected, and when a session takes two lines that scroll lands in the
+    // middle of one and cuts its text in half, which is the one thing a list of
+    // what is connected must not do. The width is the human's to have, and the
+    // caption and the log carry the rest.
     std::string row = core::format("%s  %s", s->id().c_str(),
-                                   s->stateString().c_str());
+                                   s->label().empty() ? s->address().c_str()
+                                                      : s->label().c_str());
 
     if (s->isActive()) {
       row += core::format("  %dx%d", s->screenWidth(), s->screenHeight());
 
+      // Buckets rather than a countdown. Rewriting a browser line disturbs the
+      // list, and a seconds display changes a line every second, so a session
+      // that has done nothing for a minute would keep the list refreshing.
       int64_t idle = s->msSinceChange();
-      if (idle < 2000)
+
+      if (idle < 5000)
         row += "  live";
       else
-        row += core::format("  %llds quiet", (long long)(idle / 1000));
+        row += core::format("  quiet %llds", (long long)((idle / 10000) * 10));
+    } else {
+      row += core::format("  %s", s->stateString().c_str());
     }
-
-    // The label on a second line of its own, so that neither it nor the state
-    // has to be truncated in a narrow list.
-    row += "\n      ";
-    row += s->label();
 
     rows.push_back(row);
   }
@@ -774,7 +1474,7 @@ void MonitorWindow::updateSessions()
     view_->setMessage("No VNC session is open.\n"
                       "Ask the agent to run vnc_connect against the machine "
                       "under test.");
-    status_->copy_label("No session");
+    setStatus("No session");
     return;
   }
 
@@ -818,8 +1518,8 @@ void MonitorWindow::updateView()
                                    session->lastError().empty() ?
                                      "The session is closed." :
                                      session->lastError().c_str()));
-    status_->copy_label(core::format("%s: %s", session->id().c_str(),
-                                     session->stateString().c_str()).c_str());
+    setStatus(core::format("%s: %s", session->id().c_str(),
+                           session->stateString().c_str()));
     return;
   }
 
@@ -837,10 +1537,9 @@ void MonitorWindow::updateView()
   view_->setPointer(p.x, p.y);
   view_->setMarker(session->marker());
 
-  status_->copy_label(core::format("%s  %s  %d x %d", session->id().c_str(),
-                                   session->screenName().c_str(),
-                                   session->screenWidth(),
-                                   session->screenHeight()).c_str());
+  setStatus(core::format("%s  %s  %d x %d", session->id().c_str(),
+                         session->screenName().c_str(),
+                         session->screenWidth(), session->screenHeight()));
 
   // Grabbing a framebuffer means locking the session and copying it, so it is
   // only worth doing when the server has sent something new.
