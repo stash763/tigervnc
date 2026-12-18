@@ -193,6 +193,14 @@ int main(int argc, char** argv)
   }
 
   mcp::server server(config);
+
+  // cpp-mcp leaves the capabilities unset, which serialises as null, and the
+  // spec asks for an object. Strict clients, OpenCode among them, refuse the
+  // handshake over it, so say what this server offers: tools, and nothing else.
+  mcp::json capabilities;
+  capabilities["tools"] = mcp::json{{"listChanged", false}};
+  server.set_capabilities(capabilities);
+
   server.set_instructions(
     "Drives and observes remote desktops over VNC, for automated testing.\n"
     "\n"

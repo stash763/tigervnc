@@ -444,7 +444,7 @@ private:
     return *this;
   }
 
-  json props_;
+  json props_ = json::object();
   std::vector<std::string> required_;
 };
 
